@@ -1,0 +1,14 @@
+# Extracted from a commercial game disc -- not redistributable.
+# finetune/arc.py + finetune/gmd.py regenerate all of it from your own copy.
+finetune/corpus_game.txt
+finetune/raw/
+
+# Screenshots and crops of the game.
+testdata/
+finetune/real/
+finetune/eval_real/
+
+# Build artefacts
+__pycache__/
+*.pyc
+finetune/preview.png
