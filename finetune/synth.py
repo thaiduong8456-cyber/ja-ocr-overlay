@@ -23,6 +23,21 @@ HERE = Path(__file__).resolve().parent
 FONT_DIR = Path("/home/deadpool/.config/rpcs3/dev_flash/data/font")
 FONTS = ["SCE-PS3-NR-R-JPN.TTF", "SCE-PS3-NR-B-JPN.TTF", "SCE-PS3-SR-R-JPN.TTF"]
 GLYPHS = "□△○×＋↑↓←→"
+# Mixed-script vocabulary. The game's own GMD strings are 99.2% pure Japanese
+# and contain no ® at all, so inline Latin has to be generated. These are
+# GENERIC platform and UI tokens, deliberately not phrases from any scored
+# page -- hand-copying test-page sentences in here would just be the
+# correction map again, wearing a different hat.
+ABBR = ["DLC", "HDD", "SSD", "USB", "BGM", "SE", "UI", "HP", "SP", "MP", "CPU",
+        "RAM", "LAN", "ID", "OK", "NG", "VS", "EX", "HD", "TV", "PV", "NPC",
+        "AI", "FPS", "RPG", "CG", "QTE", "MAX", "NEW", "END", "TOP"]
+BTNS = ["START", "SELECT", "OPTIONS", "SHARE", "L1", "L2", "R1", "R2", "L3",
+        "R3", "PS"]
+BRANDS = ["PlayStation", "PlayStation Store", "PlayStation Network",
+          "PlayStation Plus", "DUALSHOCK", "DualSense", "SIXAXIS"]
+UNITS = ["KB", "MB", "GB"]
+SUFFIX = ["版", "本体", "対応", "専用", "用", "形式", "機能"]
+
 BTN_TPL = ["【{g}ボタン】", "{g}ボタン", "【{g}ボタン+{g2}ボタン】", "{g}", "【{g}】",
            "{g}ボタンを押す", "【L1ボタン+{g}ボタン】", "{g}ボタン連続押し"]
 STYLES = ["paper", "paper", "paper", "brush", "brush", "chip", "callout"]
@@ -52,17 +67,72 @@ class Synth:
         self.new_chars = [c for c in base_new if c not in GLYPHS]
         self.with_new = [l for l in self.lines if any(c in l for c in self.new_chars)]
 
+    # --------------------------------------------------------------- latin
+    def _latin(self):
+        """One generic Latin/alphanumeric token as the manual would print it."""
+        rng = self.rng
+        r = rng.random()
+        if r < 0.22:
+            return rng.choice(ABBR)
+        if r < 0.38:
+            return rng.choice(BTNS)
+        if r < 0.58:                                   # Brand(R)N, the ® case
+            b = rng.choice(BRANDS)
+            mark = "®" if rng.random() < 0.75 else ""
+            tail = str(rng.randint(1, 5)) if rng.random() < 0.8 else ""
+            return f"{b}{mark}{tail}"
+        if r < 0.70:                                   # 5,000KB
+            v = rng.randint(1, 999)
+            s = f"{v},{rng.randint(0, 999):03d}" if rng.random() < 0.6 else str(v)
+            return s + rng.choice(UNITS)
+        if r < 0.80:
+            return f"P.{rng.randint(1, 199)}"
+        if r < 0.90:                                   # invented uppercase word
+            w = "".join(rng.choice("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+                        for _ in range(rng.randint(2, 7)))
+            return w + (str(rng.randint(1, 9)) if rng.random() < 0.5 else "")
+        return f"No.{rng.randint(1, 99)}"
+
+    def _mixed(self):
+        """A real corpus sentence with Latin tokens spliced in.
+
+        Splicing beats writing sentences by hand: the Japanese stays natural
+        and in-domain, only the script boundary is synthetic -- and the script
+        boundary is the thing that was failing.
+        """
+        rng = self.rng
+        base = rng.choice(self.lines)
+        tok = self._latin()
+        if rng.random() < 0.45:
+            tok += rng.choice(SUFFIX)
+        if rng.random() < 0.25:
+            o, c = rng.choice([("「", "」"), ("【", "】"), ("（", "）")])
+            tok = o + tok + c
+        i = rng.randrange(len(base) + 1) if base else 0
+        out = base[:i] + tok + base[i:]
+        # must filter here too: this path returns early from pick_text, and an
+        # out-of-charset character would KeyError in the training batcher.
+        out = "".join(ch for ch in out if ch in self.charset)
+        if len(out) > 34:
+            keep = out.find(tok[:3]) if tok[:3] in out else 0
+            start = max(0, min(keep - rng.randint(0, 12), len(out) - 34))
+            out = out[start:start + 34]
+        return out or tok
+
     # ---------------------------------------------------------------- text
     def pick_text(self):
         r = self.rng.random()
-        if r < 0.12:                                    # button templates
+        if r < 0.14:                                    # inline Latin / ®
+            return self._mixed()
+        if r < 0.24:                                    # button templates
             tpl = self.rng.choice(BTN_TPL)
             return tpl.format(g=self.rng.choice(GLYPHS), g2=self.rng.choice(GLYPHS))
-        if r < 0.32 and self.with_new:                  # oversample new rows
+        if r < 0.48 and self.with_new:
+            # Oversample lines CONTAINING the new characters -- never random
+            # character soup. Strings of unrelated characters teach the
+            # sequence model that anything may follow anything, which is
+            # exactly how オート came back as はート after the first run.
             s = self.rng.choice(self.with_new)
-        elif r < 0.40:                                  # bare new characters
-            n = self.rng.randint(2, 6)
-            s = "".join(self.rng.choice(self.new_chars) for _ in range(n))
         else:
             s = self.rng.choice(self.lines)
         s = "".join(c for c in s if c in self.charset)
@@ -180,14 +250,22 @@ class Synth:
                        stroke_width=stroke,
                        stroke_fill=0 if ink > 128 else 255)
             x += w + tracking
-        return self.degrade(im), text
+        return self.degrade(im, size=size), text
 
     # ------------------------------------------------------------- capture
-    def degrade(self, im, out_h=64):
-        """Mimic the path a crop takes: screen -> capture -> detector crop."""
+    def degrade(self, im, out_h=64, size=None):
+        """Mimic the path a crop takes: screen -> capture -> detector crop.
+
+        Blur is expressed as a fraction of the glyph height, not in absolute
+        pixels. A fixed sigma of 0.9 is mild on a 34px glyph and wipes out the
+        dakuten/handakuten stroke on a 15px one, which cost ブ/プ and セーブ/
+        セープ across the board in the first run.
+        """
         rng = self.rng
         if rng.random() < 0.8:
-            im = im.filter(ImageFilter.GaussianBlur(rng.uniform(0.2, 0.9)))
+            ref = size or im.height
+            im = im.filter(ImageFilter.GaussianBlur(
+                rng.uniform(0.012, 0.030) * ref))
         if rng.random() < 0.25:                       # non-native resolution
             f = rng.uniform(0.7, 1.3)
             im = im.resize((max(4, int(im.width * f)), max(4, int(im.height * f))),

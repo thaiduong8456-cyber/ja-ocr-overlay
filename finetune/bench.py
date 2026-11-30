@@ -16,7 +16,12 @@ HERE = Path(__file__).resolve().parent
 
 
 def norm(s):
-    return re.sub(r"[\s、。,.，．…‥]", "", unicodedata.normalize("NFKC", s))
+    # Whitespace only. Punctuation used to be stripped here too, which made
+    # dropped 。 and 、 invisible to every number this project reported -- and,
+    # because harvest.py labels crops with norm(truth), it actively taught the
+    # recogniser to omit them. NFKC still folds fullwidth forms, so （ and ，
+    # score the same as ( and , .
+    return re.sub(r"\s", "", unicodedata.normalize("NFKC", s))
 
 
 def cer(ref, hyp):

@@ -443,9 +443,14 @@ costs about what one used to.
 `testdata/<name>.png` is a screenshot, `<name>.txt` is what the page actually
 says, transcribed by eye. `score.py` runs page mode over each image and reports
 the character error rate of the joined Japanese against the transcription,
-NFKC-normalised with spacing and punctuation ignored. With the default
-`--ocr easy`: pages 04, 05 and 06 score 0.00%, page 07 scores 3.70%, page 08
-scores 5.41%. `score.py --ocr meiki` scores a different engine; see the engine
+NFKC-normalised with **spacing ignored and punctuation counted**.
+
+> **The metric changed on 2026-11-30.** `、` and `。` used to be stripped
+> before scoring. Every CER in the sections above was measured that way and is
+> **not comparable** to anything dated 2026-11-30 or later; under the current
+> metric stock EasyOCR scores 12.88% raw on pages 04-08, not 10.27%. See
+> "Closing the ® and mixed-script gaps" at the end for why the old metric was
+> actively harmful rather than merely generous. `score.py --ocr meiki` scores a different engine; see the engine
 bake-off below. Add a page to
 `testdata/` whenever a training pass turns up a new kind of screen, and run
 this before and after changing the pipeline -- four of the fixes above looked
@@ -743,6 +748,10 @@ a reminder that this scorer measures the pipeline, not the model.
 
 ## Fine-tuning the recogniser: japanese_g2 -> sb4_g2 (2026-11-29)
 
+> Numbers in this section use the **old** metric, which stripped `、` and `。`
+> before scoring. They are kept as written for the record. The section after
+> it re-measures everything under the current metric.
+
 Every pass up to here left the weights alone and grew a correction map around
 them. That map is now 169 entries hand-fitted to five pages, and the bake-off
 above put a number on what it is worth on page 09: nothing. This pass changes
@@ -865,3 +874,87 @@ Rebuild end to end:
     $ENV finetune/train.py --steps 8000     # ~15 min, writes japanese_g2_sb4.pth
     $ENV finetune/install.py                # -> ~/.EasyOCR/{model,user_network}
     $ENV score.py --ocr sb4 --no-fixes      # model alone, no correction map
+
+## Closing the ® and mixed-script gaps (2026-11-30)
+
+The 11-29 pass claimed a ~2.6% page CER and an honest-looking held-out number.
+Pointing it at a page captured live -- which turned out to be **09/30 of the
+same manual**, the literal "page 09" earlier sections kept using as shorthand
+for *unseen* -- showed it reading `オート` as `はート` and `セーブ` as
+`セープ` where stock EasyOCR got both right. That page is now
+`testdata/page09.{png,txt}`, 23 paragraphs and 769 scored characters,
+transcribed by eye like the others.
+
+### The metric was not just lenient, it was teaching the model to be wrong
+
+`score.py` stripped `、` and `。` before scoring, so dropped punctuation was
+invisible in every number this project ever reported. That alone would only be
+a reporting gap. The damage was that `harvest.py` labels each real crop with
+`norm(truth)` -- the same function -- so **44 of 105 training labels had their
+punctuation deleted**, and a quarter of every training batch was actively
+teaching the recogniser to omit `。`. The metric was feeding the training set.
+
+`norm()` now strips whitespace only. NFKC still folds fullwidth forms, so `（`
+and `，` score the same as `(` and `,`.
+
+### Three fixes to the synthesiser
+
+- **Random character soup removed.** 8% of samples were strings of unrelated
+  characters, drawn to give the new charset rows gradient. They taught the
+  BiLSTM that any character may follow any other, which is precisely how
+  `オート` decodes as `はート`. New characters are still oversampled, but only
+  through real corpus lines that contain them.
+- **Blur tied to glyph height.** Was a flat 0.2-0.9px sigma; that is mild on a
+  34px glyph and erases the dakuten stroke on a 15px one, which cost `ブ`/`プ`
+  across the board. Now 0.012-0.030 x the rendered size.
+- **Mixed script generated.** The game's own GMD strings are 99.2% pure
+  Japanese and contain **no `®` at all**, so a charset row for `®` had no
+  training data behind it -- the first retrain produced it 0 times out of 5 on
+  page 09. `_latin()` now emits generic platform tokens (`DLC`, `HDD`, `START`,
+  `Brand®N`, `5,000KB`, `P.12`, invented uppercase words) and `_mixed()`
+  splices them into real corpus sentences at random positions.
+
+Splicing rather than writing sentences by hand is the point: hand-authored
+mixed-script phrases would mean copying the scored page's own wording into the
+training set, which is the correction map's mistake wearing a different hat.
+The Japanese stays natural and in-domain; only the script boundary -- the part
+that was failing -- is synthetic.
+
+### Results, all under the current metric
+
+| | pages 04-08 | **page 09 (unseen)** | all six |
+|---|---|---|---|
+| stock, no map | 12.88% | 20.42% | 14.65% |
+| stock + 181-entry map | 4.31% | 20.29% | 8.06% |
+| fine-tuned v2 (punctuation + blur + soup), no map | 3.71% | 18.99% | 7.29% |
+| **fine-tuned v3 (+ mixed script), no map** | **3.35%** | **15.86%** | **6.29%** |
+| fine-tuned v3 + map | 2.95% | 14.82% | 5.74% |
+
+`®` now reads correctly in `PlayStation®3本体のHDDに` and `PlayStation®4版`
+(2 of 5, against 0 before); the three misses are in low-contrast red-on-pink
+note text.
+
+### What page 09 settled
+
+**The correction map is worth 8.57 points on the five pages it was fitted to
+and 0.13 points on page 09.** Earlier sections predicted the map was worth
+roughly nothing on an unseen page. That is now measured rather than argued.
+
+**The fine-tuned model needs no map.** At 3.35% with the map switched off it
+beats stock-plus-map (4.31%) on the very pages the map was built for, and by
+4.4 points on the page neither was tuned for (15.86% against 20.29%).
+
+### A caution about the crop metric
+
+Held-out *crop* CER went the wrong way across this pass (3.72% -> 4.14%) while
+every *page* number improved. The crop set is 67 images from pages 05 and 08
+only, so it contains almost no Latin and under-weights exactly what this pass
+fixed. `bench.py` is a fast training signal; `score.py` is the verdict.
+
+### Still open on page 09
+
+`PlayStation恩3` (one `®` read as `恩`) and the red-on-pink `※` notes, which
+are a contrast-and-size problem rather than a script one. Page 09 at 15.86%
+remains far above pages 04-08 at 3.35%, so one genuinely unseen page is still
+worth about five times the error of the tuned ones -- a useful reminder of
+what these numbers mean before another page joins the set.
